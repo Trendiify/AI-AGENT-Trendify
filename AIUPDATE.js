@@ -262,6 +262,7 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
   await saveMessage(env, chatId, "user", image ? `[تصویر] ${userText}` : file ? `[فایل: ${file.name}] ${userText}` : userText);
 
   const toolsUsed = [];
+  const trace = {};
   const sentFiles = [];
   let raw = "";
   let nudged = false;
@@ -271,7 +272,7 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
       statusSent = true;
       await send(env, chatId, "⏳ نتیجه را گرفتم، دارم ادامه می‌دهم...").catch(() => {});
     }
-    raw = await callAI(env, messages, { max_tokens: 3500 });
+    raw = await callAI(env, messages, { max_tokens: 3500, trace });
     if (isAIError(raw)) return { text: raw + "\n\nبنویس «ادامه بده» تا دوباره تلاش کنم." };
     raw = raw.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 
@@ -362,7 +363,9 @@ async function agentTurnInner(env, chatId, userText, died, image, file) {
   await setSetting(env, "last_reflection", debug);
   await saveMessage(env, chatId, "assistant", `${finalReply}\n${LEARN_MARK} ${learnRaw.trim() || "{}"}`);
 
-  let out = (died ? "ℹ️ دفعه‌ی قبل کار وسط راه قطع شده بود (محدودیت زمان یا منابع ورکر). ادامه می‌دهم.\n\n" : "") + finalReply + proposal;
+  let out = (died ? "ℹ️ دفعه‌ی قبل کار وسط راه قطع شده بود (محدودیت زمان یا منابع ورکر). ادامه می‌دهم.\n\n" : "") +
+    (trace.fallback ? `↩️ (مدل اصلی در دسترس نبود؛ پاسخ از مدل پشتیبان: ${trace.fallback})\n\n` : "") +
+    finalReply + proposal;
   if (applied.summary.length && showLearn !== "0") out += `\n\n🧠 ${applied.summary.join(" · ")}`;
   return { text: out, markup };
 }
@@ -767,7 +770,7 @@ async function handleCommand(env, chatId, text, msgId) {
         "/learn متن ← یک دستور/اسکیل مستقیم یاد بده\n/delskill نام ← حذف اسکیل\n/forget شماره ← حذف یک حافظه\n" +
         "/reset پاک کردن تاریخچه گفتگو\n/report گزارش یادگیری هفته\n/quiet و /verbose نمایش یا پنهان کردن پیام «🧠 یاد گرفتم»\n" +
         "/connect نام آدرس توکن ← اتصال یک سرویس\n/services سرویس‌های متصل\n/disconnect نام ← قطع و حذف توکن\n/audit تاریخچه کارهایی که روی سرویس‌ها کردم\n" +
-        "/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
+        "/model وضعیت مدل اصلی و پشتیبان (/model test برای تست زنده)\n/debug آخرین خروجی یادگیری\n/backup بکاپ فوری گیت‌هاب\n/restore بازگردانی از گیت‌هاب");
 
     case "/skills": {
       const r = await env.DB.prepare("SELECT name, instructions FROM skills ORDER BY name").all();
@@ -878,6 +881,34 @@ async function handleCommand(env, chatId, text, msgId) {
       return send(env, chatId, `✅ سرویس «${name}» متصل شد و توکن رمزنگاری و ذخیره شد. پیام حاوی توکن را پاک کردم.\nمی‌توانی بگویی مثلاً «ریپوهای من را در ${name} نشان بده».`);
     }
 
+    case "/model": {
+      const host = (u) => { try { return new URL(u).host; } catch { return u || "؟"; } };
+      const missing = FALLBACK_VARS.filter((k) => !env[k]);
+      let t = `🧠 مدل اصلی: ${env.AI_MODEL || "؟"} @ ${host(env.AI_API_URL)}\n`;
+      t += missing.length === 3 ? "↩️ پشتیبان: تنظیم نشده\n"
+        : missing.length ? `↩️ پشتیبان: ناقص ❌ و غیرفعال. این متغیرها دیده نشدند: ${missing.join("، ")}\n(اسم‌ها باید دقیقاً همین‌ها باشند و بعد از افزودن Deploy بزنی)\n`
+        : `↩️ پشتیبان: ${env.AI_FALLBACK_MODEL} @ ${host(env.AI_FALLBACK_URL)} ✅ فعال\n`;
+      t += `👁 بینایی (AI_VISION): ${env.AI_VISION ? "روشن" : "خاموش"}\n`;
+      let ev = null;
+      try { ev = JSON.parse((await getSetting(env, "fallback_event")) || "null"); } catch {}
+      t += ev ? `\nآخرین بار که پشتیبان وارد شد: ${Math.round((Date.now() - ev.ts) / 60000)} دقیقه پیش\nدلیل خطای اصلی: ${ev.reason}\n` : "\nتا حالا پشتیبان لازم نشده است.\n";
+
+      if (arg === "test") {
+        const probe = async (cfg) => {
+          const t0 = Date.now();
+          const r = await callProvider(cfg, [{ role: "user", content: "فقط کلمه‌ی OK را بنویس." }], { max_tokens: 300, temperature: 0 }, 1);
+          return isAIError(r) ? `❌ ${String(r).slice(AI_ERR.length + 1, AI_ERR.length + 160)}` : `✅ پاسخ داد (${((Date.now() - t0) / 1000).toFixed(1)} ثانیه)`;
+        };
+        t += `\n🔬 تست زنده:\nاصلی: ${await probe({ url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT })}\n`;
+        t += missing.length === 0
+          ? `پشتیبان: ${await probe({ url: env.AI_FALLBACK_URL, key: env.AI_FALLBACK_KEY, model: env.AI_FALLBACK_MODEL })}\n`
+          : "پشتیبان: (تنظیم نشده/ناقص)\n";
+      } else {
+        t += "\nبرای تست زنده‌ی هر دو مدل: /model test";
+      }
+      return send(env, chatId, t);
+    }
+
     case "/task": {
       let t = null;
       try { t = JSON.parse((await getSetting(env, "current_task")) || "null"); } catch {}
@@ -916,26 +947,49 @@ async function handleCommand(env, chatId, text, msgId) {
 
 // ==================== توابع کمکی ====================
 
-// تماس با مدل: ابتدا سرویس اصلی، و اگر شکست خورد (مثلاً سهمیه تمام شد) سرویس پشتیبان (اختیاری)
-async function callAI(env, messages, opts = {}) {
-  const primary = await callProvider(
-    { url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT },
-    messages, opts, 2
-  );
-  if (!isAIError(primary)) return primary;
+// تماس با مدل: سرویس اصلی؛ اگر خطا داد (مثلاً سهمیه تمام شد) سرویس پشتیبان (اختیاری).
+// بعد از خطای اصلی، چند دقیقه مستقیم سراغ پشتیبان می‌رود تا هر پیام الکی منتظر مدل خراب نماند.
+let primarySkipUntil = 0;
+const FALLBACK_VARS = ["AI_FALLBACK_URL", "AI_FALLBACK_KEY", "AI_FALLBACK_MODEL"];
 
-  if (env.AI_FALLBACK_URL && env.AI_FALLBACK_KEY && env.AI_FALLBACK_MODEL) {
-    const textOnly = messages.map((m) => Array.isArray(m.content)
-      ? { ...m, content: m.content.filter((x) => x.type === "text").map((x) => x.text).join("\n") + "\n[تصویر حذف شد: مدل پشتیبان تصویر نمی‌فهمد]" }
-      : m);
-    const fb = await callProvider(
-      { url: env.AI_FALLBACK_URL, key: env.AI_FALLBACK_KEY, model: env.AI_FALLBACK_MODEL },
-      textOnly, opts, 1
-    );
-    if (!isAIError(fb)) return fb;
-    return `${AI_ERR} اصلی: ${primary.slice(AI_ERR.length + 1, AI_ERR.length + 200)} | پشتیبان: ${fb.slice(AI_ERR.length + 1, AI_ERR.length + 200)}`;
+async function callAI(env, messages, opts = {}) {
+  const primaryCfg = { url: env.AI_API_URL, key: env.AI_API_KEY, model: env.AI_MODEL, effort: env.AI_REASONING_EFFORT };
+  const hasFb = FALLBACK_VARS.every((k) => !!env[k]);
+  const skipPrimary = hasFb && Date.now() < primarySkipUntil;
+
+  let primary = null;
+  if (!skipPrimary) {
+    primary = await callProvider(primaryCfg, messages, opts, 2);
+    if (!isAIError(primary)) return primary;
   }
-  return primary;
+  if (!hasFb) return primary;
+
+  // مدل پشتیبان تصویر نمی‌فهمد
+  const textOnly = messages.map((m) => Array.isArray(m.content)
+    ? { ...m, content: m.content.filter((x) => x.type === "text").map((x) => x.text).join("\n") + "\n[تصویر حذف شد: مدل پشتیبان تصویر نمی‌فهمد]" }
+    : m);
+  const fb = await callProvider(
+    { url: env.AI_FALLBACK_URL, key: env.AI_FALLBACK_KEY, model: env.AI_FALLBACK_MODEL },
+    textOnly, opts, 1
+  );
+  const cut = (x) => String(x).slice(AI_ERR.length + 1, AI_ERR.length + 200);
+
+  if (!isAIError(fb)) {
+    if (opts.trace) opts.trace.fallback = env.AI_FALLBACK_MODEL;
+    if (!skipPrimary) {
+      primarySkipUntil = Date.now() + 180000;
+      await setSetting(env, "fallback_event", JSON.stringify({ ts: Date.now(), reason: cut(primary) })).catch(() => {});
+    }
+    return fb;
+  }
+
+  // پشتیبان هم شکست خورد: اگر اصلی را رد کرده بودیم، یک بار آخر امتحانش کن
+  if (skipPrimary) {
+    const p2 = await callProvider(primaryCfg, messages, opts, 1);
+    if (!isAIError(p2)) { primarySkipUntil = 0; return p2; }
+    primary = p2;
+  }
+  return `${AI_ERR} اصلی: ${cut(primary)} | پشتیبان: ${cut(fb)}`;
 }
 
 async function callProvider(cfg, messages, opts, attempts) {
